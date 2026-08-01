@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>LumiLink v0.1 - Decoder (Auto-Align)</title>
+    <title>LumiLink v0.1 - Decoder (Robust Auto-Align)</title>
     <style>
         body {
             font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
@@ -80,7 +80,7 @@
 <body>
 
     <h1>LumiLink Decoder</h1>
-    <p style="font-size: 14px; color: #ccc; margin-top:0;">Point at the Iris. Auto-alignment will track it.</p>
+    <p style="font-size: 14px; color: #ccc; margin-top:0;">Point at the Iris. Ensure Green Tracker locks.</p>
     
     <div class="container">
         <video id="video" autoplay playsinline></video>
@@ -137,15 +137,17 @@
             return (crc ^ (-1)) >>> 0;
         }
 
-        // Robust Color Classifier (ignores exact bounds, uses dominance)
+        // Extremely Robust Color Classifier
         function classifyColorRobust(r, g, b) {
-            // Screen black is rarely 0,0,0. Usually around 20-50.
-            // If it's overall dark, it's black (0).
-            if (r < 90 && g < 90 && b < 90) return 0;
+            let max = Math.max(r, g, b);
+            let min = Math.min(r, g, b);
+            
+            // If it's overall dark, or the color is very desaturated (gray glare), call it black
+            if (max < 80 || (max - min) < 30) return 0; // Black
             
             // Otherwise, find the dominant channel
-            if (r > g && r > b) return 1; // Red
-            if (g > r && g > b) return 2; // Green
+            if (r === max) return 1; // Red
+            if (g === max) return 2; // Green
             return 3; // Blue
         }
 
@@ -159,13 +161,12 @@
             // 1. Find the White Center
             let wSumX = 0, wSumY = 0, wCount = 0;
             
-            // We scan the middle 300x300 for speed
+            // Scan middle 300x300
             for (let y = 50; y < 350; y += 2) {
                 for (let x = 50; x < 350; x += 2) {
                     let idx = (y * 400 + x) * 4;
                     let r = pixels[idx], g = pixels[idx+1], b = pixels[idx+2];
                     
-                    // High brightness = white center
                     if (r > 180 && g > 180 && b > 180) {
                         wSumX += x; wSumY += y; wCount++;
                     }
@@ -178,37 +179,35 @@
                 let cx = wSumX / wCount;
                 let cy = wSumY / wCount;
                 
-                // 2. Find the Red Orientation Dot (near the center)
-                let rSumX = 0, rSumY = 0, rCount = 0;
+                // 2. Find the Cyan Orientation Dot
+                let cSumX = 0, cSumY = 0, cCount = 0;
                 
-                // Scan a 100x100 window around the white center
-                let startX = Math.max(0, Math.floor(cx - 50));
-                let endX = Math.min(400, Math.floor(cx + 50));
-                let startY = Math.max(0, Math.floor(cy - 50));
-                let endY = Math.min(400, Math.floor(cy + 50));
+                let startX = Math.max(0, Math.floor(cx - 60));
+                let endX = Math.min(400, Math.floor(cx + 60));
+                let startY = Math.max(0, Math.floor(cy - 60));
+                let endY = Math.min(400, Math.floor(cy + 60));
                 
                 for (let y = startY; y < endY; y++) {
                     for (let x = startX; x < endX; x++) {
                         let idx = (y * 400 + x) * 4;
                         let r = pixels[idx], g = pixels[idx+1], b = pixels[idx+2];
                         
-                        // Dominant red, low green/blue
-                        if (r > 120 && g < 80 && b < 80) {
-                            rSumX += x; rSumY += y; rCount++;
+                        // Dominant cyan: high green and blue, low red
+                        if (g > 150 && b > 150 && r < 100) {
+                            cSumX += x; cSumY += y; cCount++;
                         }
                     }
                 }
                 
-                if (rCount > 2) {
-                    let rx = rSumX / rCount;
-                    let ry = rSumY / rCount;
+                if (cCount > 2) {
+                    let rx = cSumX / cCount;
+                    let ry = cSumY / cCount;
                     
-                    // Calculate Transform
                     let dx = rx - cx;
                     let dy = ry - cy;
                     let distance = Math.sqrt(dx*dx + dy*dy);
                     
-                    let scale = distance / 25.0; // The red dot is at radius 25 in the encoder
+                    let scale = distance / 25.0; // The cyan dot is at radius 25 in the encoder
                     let angle = Math.atan2(dy, dx);
                     
                     // Draw Debug Overlay
@@ -233,17 +232,16 @@
                             let px = Math.floor(cx + midRadius * Math.cos(theta));
                             let py = Math.floor(cy + midRadius * Math.sin(theta));
                             
-                            // Bounds check
                             if (px >= 0 && px < 400 && py >= 0 && py < 400) {
                                 let idx = (py * 400 + px) * 4;
                                 let pr = pixels[idx], pg = pixels[idx+1], pb = pixels[idx+2];
                                 colorIndices.push(classifyColorRobust(pr, pg, pb));
                                 
-                                // Draw tiny dot where we sampled
-                                ctxDebug.fillStyle = '#fff';
-                                ctxDebug.fillRect(px, py, 1, 1);
+                                // Draw debug sample point
+                                ctxDebug.fillStyle = 'rgba(255,255,255,0.5)';
+                                ctxDebug.fillRect(px, py, 2, 2);
                             } else {
-                                colorIndices.push(0); // Default to black if out of bounds
+                                colorIndices.push(0);
                             }
                         }
                     }
@@ -258,7 +256,26 @@
         function processSampledColors(colorIndices) {
             if (colorIndices.length !== 256) return;
             
-            // Reconstruct 64 bytes
+            // Try Normal Decode
+            if (tryDecode(colorIndices)) return;
+            
+            // Try Mirrored Decode (in case front-camera or OS horizontally flips the video)
+            let mirroredIndices = [];
+            let ptr = 0;
+            for (let ring = 0; ring < RINGS.length; ring++) {
+                let sectors = RINGS[ring];
+                let ringColors = colorIndices.slice(ptr, ptr + sectors);
+                
+                mirroredIndices.push(ringColors[0]);
+                for (let i = sectors - 1; i > 0; i--) {
+                    mirroredIndices.push(ringColors[i]);
+                }
+                ptr += sectors;
+            }
+            tryDecode(mirroredIndices);
+        }
+
+        function tryDecode(colorIndices) {
             let packet = new Uint8Array(64);
             for (let i = 0; i < 64; i++) {
                 let c1 = colorIndices[i*4];
@@ -269,9 +286,9 @@
             }
             
             let seqId = packet[0];
-            if (seqId === lastSeqId) return;
+            if (seqId === lastSeqId) return true; // Already processed this frame, treat as success to stop mirror check
             
-            // CRC Verification
+            // CRC
             let crcBuffer = new Uint8Array(60);
             crcBuffer.set(packet.slice(0, 7), 0);
             crcBuffer.set(packet.slice(11, 64), 7);
@@ -282,17 +299,15 @@
             if ((calculatedCrc >>> 0) !== (packetCrc >>> 0)) {
                 crcFails++;
                 document.getElementById('stat-crc').innerText = `CRC Fails: ${crcFails}`;
-                return;
+                return false;
             }
             
+            // CRC Passed!
             lastSeqId = seqId;
-            
-            let version = packet[1];
-            let type = packet[2]; // 1 = text
             let total = (packet[3] << 8) | packet[4];
             let current = (packet[5] << 8) | packet[6];
             
-            if (total === 0) return;
+            if (total === 0) return true;
             
             totalPacketsExpected = total;
             packetBuffer[current] = packet.slice(11, 48); // 37 payload bytes
@@ -303,6 +318,8 @@
             if (receivedCount === totalPacketsExpected) {
                 assemblePayload();
             }
+            
+            return true;
         }
 
         function assemblePayload() {
@@ -326,12 +343,10 @@
 
         document.getElementById('btn-start').addEventListener('click', async () => {
             try {
-                // Remove environment facing mode constraint for easier desktop testing, but prefer rear camera
                 const stream = await navigator.mediaDevices.getUserMedia({ 
                     video: { facingMode: 'environment', width: 400, height: 400 } 
                 });
                 video.srcObject = stream;
-                
                 document.getElementById('btn-start').style.display = 'none';
                 
                 video.onloadedmetadata = () => {
