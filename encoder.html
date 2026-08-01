@@ -61,7 +61,7 @@
         }
 
         #lumilink-canvas {
-            background: #fff;
+            background: #000;
             border-radius: 50%;
             box-shadow: 0 0 20px rgba(0,0,0,0.8);
         }
@@ -222,11 +222,6 @@
                     ctx.arc(cx, cy, outer, startAngle, endAngle);
                     ctx.arc(cx, cy, inner, endAngle, startAngle, true);
                     ctx.fill();
-                    
-                    // White separator lines for robust computer vision edge detection
-                    ctx.strokeStyle = '#fff';
-                    ctx.lineWidth = 1;
-                    ctx.stroke();
                 }
             }
         }

@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>LumiLink v0.1 - Decoder</title>
+    <title>LumiLink v0.1 - Decoder (Auto-Align)</title>
     <style>
         body {
             font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
@@ -15,11 +15,11 @@
             padding: 20px;
             margin: 0;
         }
-        h1 { margin-bottom: 10px; font-size: 24px; }
+        h1 { margin-bottom: 5px; font-size: 24px; }
         
         .container {
             position: relative;
-            margin-top: 20px;
+            margin-top: 10px;
         }
 
         video {
@@ -29,11 +29,10 @@
             width: 400px;
             height: 400px;
             object-fit: cover;
-            transform: scaleX(-1); /* Mirror for front camera ease, though rear camera is better */
         }
         
-        /* Reticle Overlay */
-        #reticle {
+        /* Debug Overlay */
+        #debug-canvas {
             position: absolute;
             top: 0; left: 0;
             width: 400px; height: 400px;
@@ -80,12 +79,12 @@
 </head>
 <body>
 
-    <h1>LumiLink Decoder (Iris)</h1>
-    <p style="font-size: 14px; color: #ccc; margin-top:0;">Align the Iris perfectly within the red reticle.</p>
+    <h1>LumiLink Decoder</h1>
+    <p style="font-size: 14px; color: #ccc; margin-top:0;">Point at the Iris. Auto-alignment will track it.</p>
     
     <div class="container">
         <video id="video" autoplay playsinline></video>
-        <canvas id="reticle" width="400" height="400"></canvas>
+        <canvas id="debug-canvas" width="400" height="400"></canvas>
         <canvas id="hidden-canvas" width="400" height="400" style="display:none;"></canvas>
     </div>
     
@@ -105,6 +104,9 @@
         const hiddenCanvas = document.getElementById('hidden-canvas');
         const ctxHidden = hiddenCanvas.getContext('2d', { willReadFrequently: true });
         
+        const debugCanvas = document.getElementById('debug-canvas');
+        const ctxDebug = debugCanvas.getContext('2d');
+        
         const RINGS = [16, 32, 48, 64, 96]; // 256 sectors
         
         let packetBuffer = {};
@@ -112,32 +114,6 @@
         let crcFails = 0;
         let lastSeqId = -1;
         let isDecoding = false;
-
-        // Draw Reticle
-        function drawReticle() {
-            const canvas = document.getElementById('reticle');
-            const ctx = canvas.getContext('2d');
-            const cx = 200, cy = 200;
-            
-            ctx.clearRect(0, 0, 400, 400);
-            
-            // Outer bounding ring (radius 190)
-            ctx.strokeStyle = 'rgba(255, 0, 0, 0.5)';
-            ctx.lineWidth = 2;
-            ctx.beginPath(); ctx.arc(cx, cy, 190, 0, Math.PI*2); ctx.stroke();
-            
-            // Bullseye boundary (radius 40)
-            ctx.beginPath(); ctx.arc(cx, cy, 40, 0, Math.PI*2); ctx.stroke();
-            
-            // Orientation marker guide (angle 0)
-            ctx.fillStyle = 'rgba(255, 0, 0, 0.5)';
-            ctx.beginPath(); ctx.arc(cx + 25, cy, 6, 0, Math.PI*2); ctx.fill();
-            
-            // Crosshairs
-            ctx.beginPath(); ctx.moveTo(cx - 10, cy); ctx.lineTo(cx + 10, cy); ctx.stroke();
-            ctx.beginPath(); ctx.moveTo(cx, cy - 10); ctx.lineTo(cx, cy + 10); ctx.stroke();
-        }
-        drawReticle();
 
         // CRC-32 Implementation
         const crcTable = (function() {
@@ -161,59 +137,121 @@
             return (crc ^ (-1)) >>> 0;
         }
 
-        // Color Classifier (Nearest Euclidean Distance)
-        function classifyColor(r, g, b) {
-            // Colors: Black(00), Red(01), Green(10), Blue(11)
-            const dists = [
-                { val: 0, d: r*r + g*g + b*b }, // Black
-                { val: 1, d: (r-255)**2 + g*g + b*b }, // Red
-                { val: 2, d: r*r + (g-255)**2 + b*b }, // Green
-                { val: 3, d: r*r + g*g + (b-255)**2 }  // Blue
-            ];
-            dists.sort((a,b) => a.d - b.d);
-            return dists[0].val;
+        // Robust Color Classifier (ignores exact bounds, uses dominance)
+        function classifyColorRobust(r, g, b) {
+            // Screen black is rarely 0,0,0. Usually around 20-50.
+            // If it's overall dark, it's black (0).
+            if (r < 90 && g < 90 && b < 90) return 0;
+            
+            // Otherwise, find the dominant channel
+            if (r > g && r > b) return 1; // Red
+            if (g > r && g > b) return 2; // Green
+            return 3; // Blue
         }
 
         function sampleFrame() {
             if (!isDecoding) return;
             
-            // Draw current video frame to hidden canvas
             ctxHidden.drawImage(video, 0, 0, 400, 400);
             const imgData = ctxHidden.getImageData(0, 0, 400, 400);
             const pixels = imgData.data;
 
-            const cx = 200, cy = 200;
-            const maxRadius = 190;
-            const ringThickness = (maxRadius - 40) / RINGS.length;
+            // 1. Find the White Center
+            let wSumX = 0, wSumY = 0, wCount = 0;
             
-            let colorIndices = [];
-            
-            // Sample the exact center of each sector based on the reticle
-            for (let r = 0; r < RINGS.length; r++) {
-                let midRadius = 40 + r * ringThickness + (ringThickness / 2);
-                let sectors = RINGS[r];
-                
-                for (let s = 0; s < sectors; s++) {
-                    let angle = (s * Math.PI * 2) / sectors + (Math.PI / sectors); // middle of sector
+            // We scan the middle 300x300 for speed
+            for (let y = 50; y < 350; y += 2) {
+                for (let x = 50; x < 350; x += 2) {
+                    let idx = (y * 400 + x) * 4;
+                    let r = pixels[idx], g = pixels[idx+1], b = pixels[idx+2];
                     
-                    // Because video is mirrored (scaleX(-1) in CSS), the actual pixel data is NOT mirrored.
-                    // If the user uses a rear camera (no mirror), we should handle it. 
-                    // Let's assume standard non-mirrored coordinate extraction for the math:
-                    let px = Math.floor(cx + midRadius * Math.cos(angle));
-                    let py = Math.floor(cy + midRadius * Math.sin(angle));
-                    
-                    let idx = (py * 400 + px) * 4;
-                    let pr = pixels[idx];
-                    let pg = pixels[idx+1];
-                    let pb = pixels[idx+2];
-                    
-                    colorIndices.push(classifyColor(pr, pg, pb));
+                    // High brightness = white center
+                    if (r > 180 && g > 180 && b > 180) {
+                        wSumX += x; wSumY += y; wCount++;
+                    }
                 }
             }
             
-            processSampledColors(colorIndices);
+            ctxDebug.clearRect(0, 0, 400, 400);
             
-            // Request next frame
+            if (wCount > 10) {
+                let cx = wSumX / wCount;
+                let cy = wSumY / wCount;
+                
+                // 2. Find the Red Orientation Dot (near the center)
+                let rSumX = 0, rSumY = 0, rCount = 0;
+                
+                // Scan a 100x100 window around the white center
+                let startX = Math.max(0, Math.floor(cx - 50));
+                let endX = Math.min(400, Math.floor(cx + 50));
+                let startY = Math.max(0, Math.floor(cy - 50));
+                let endY = Math.min(400, Math.floor(cy + 50));
+                
+                for (let y = startY; y < endY; y++) {
+                    for (let x = startX; x < endX; x++) {
+                        let idx = (y * 400 + x) * 4;
+                        let r = pixels[idx], g = pixels[idx+1], b = pixels[idx+2];
+                        
+                        // Dominant red, low green/blue
+                        if (r > 120 && g < 80 && b < 80) {
+                            rSumX += x; rSumY += y; rCount++;
+                        }
+                    }
+                }
+                
+                if (rCount > 2) {
+                    let rx = rSumX / rCount;
+                    let ry = rSumY / rCount;
+                    
+                    // Calculate Transform
+                    let dx = rx - cx;
+                    let dy = ry - cy;
+                    let distance = Math.sqrt(dx*dx + dy*dy);
+                    
+                    let scale = distance / 25.0; // The red dot is at radius 25 in the encoder
+                    let angle = Math.atan2(dy, dx);
+                    
+                    // Draw Debug Overlay
+                    ctxDebug.strokeStyle = '#00FF00';
+                    ctxDebug.lineWidth = 2;
+                    ctxDebug.beginPath(); ctxDebug.arc(cx, cy, 35 * scale, 0, Math.PI*2); ctxDebug.stroke();
+                    ctxDebug.beginPath(); ctxDebug.moveTo(cx, cy); ctxDebug.lineTo(rx, ry); ctxDebug.stroke();
+                    
+                    // 3. Sample Sectors
+                    const maxRadius = 190;
+                    const ringThickness = (maxRadius - 40) / RINGS.length;
+                    
+                    let colorIndices = [];
+                    
+                    for (let ring = 0; ring < RINGS.length; ring++) {
+                        let midRadius = (40 + ring * ringThickness + (ringThickness / 2)) * scale;
+                        let sectors = RINGS[ring];
+                        
+                        for (let s = 0; s < sectors; s++) {
+                            let theta = (s * Math.PI * 2) / sectors + (Math.PI / sectors) + angle;
+                            
+                            let px = Math.floor(cx + midRadius * Math.cos(theta));
+                            let py = Math.floor(cy + midRadius * Math.sin(theta));
+                            
+                            // Bounds check
+                            if (px >= 0 && px < 400 && py >= 0 && py < 400) {
+                                let idx = (py * 400 + px) * 4;
+                                let pr = pixels[idx], pg = pixels[idx+1], pb = pixels[idx+2];
+                                colorIndices.push(classifyColorRobust(pr, pg, pb));
+                                
+                                // Draw tiny dot where we sampled
+                                ctxDebug.fillStyle = '#fff';
+                                ctxDebug.fillRect(px, py, 1, 1);
+                            } else {
+                                colorIndices.push(0); // Default to black if out of bounds
+                            }
+                        }
+                    }
+                    
+                    processSampledColors(colorIndices);
+                }
+            }
+            
             requestAnimationFrame(sampleFrame);
         }
 
@@ -231,7 +269,7 @@
             }
             
             let seqId = packet[0];
-            if (seqId === lastSeqId) return; // Ignore duplicate frames
+            if (seqId === lastSeqId) return;
             
             // CRC Verification
             let crcBuffer = new Uint8Array(60);
@@ -241,7 +279,6 @@
             let calculatedCrc = crc32(crcBuffer);
             let packetCrc = (packet[7] << 24) | (packet[8] << 16) | (packet[9] << 8) | packet[10];
             
-            // Note: JS bitwise ops deal with signed 32-bit ints, so we use >>> 0 to ensure unsigned comparison
             if ((calculatedCrc >>> 0) !== (packetCrc >>> 0)) {
                 crcFails++;
                 document.getElementById('stat-crc').innerText = `CRC Fails: ${crcFails}`;
@@ -250,7 +287,6 @@
             
             lastSeqId = seqId;
             
-            // Parse Packet
             let version = packet[1];
             let type = packet[2]; // 1 = text
             let total = (packet[3] << 8) | packet[4];
@@ -264,7 +300,6 @@
             let receivedCount = Object.keys(packetBuffer).length;
             document.getElementById('stat-packets').innerText = `Packets: ${receivedCount} / ${totalPacketsExpected}`;
             
-            // Check if transfer complete
             if (receivedCount === totalPacketsExpected) {
                 assemblePayload();
             }
@@ -280,34 +315,23 @@
                 }
             }
             
-            // Decode UTF-8 (removing null padding)
             let endIdx = fullBuffer.indexOf(0);
             if (endIdx === -1) endIdx = fullBuffer.length;
             
             let text = new TextDecoder().decode(fullBuffer.slice(0, endIdx));
             document.getElementById('decoded-text').innerText = text;
             
-            // Reset for next stream
             packetBuffer = {};
-            // Don't reset totalPacketsExpected immediately so UI stays
         }
 
         document.getElementById('btn-start').addEventListener('click', async () => {
             try {
+                // Remove environment facing mode constraint for easier desktop testing, but prefer rear camera
                 const stream = await navigator.mediaDevices.getUserMedia({ 
                     video: { facingMode: 'environment', width: 400, height: 400 } 
                 });
                 video.srcObject = stream;
                 
-                // Ensure video doesn't mirror if it's the rear camera
-                const track = stream.getVideoTracks()[0];
-                const settings = track.getSettings();
-                if (settings.facingMode === 'environment') {
-                    video.style.transform = 'scaleX(1)';
-                } else {
-                    video.style.transform = 'scaleX(1)'; // Actually, let's force no mirror for accurate reticle alignment
-                }
-
                 document.getElementById('btn-start').style.display = 'none';
                 
                 video.onloadedmetadata = () => {
