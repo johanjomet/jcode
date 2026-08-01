@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LumiLink v0.1 - Encoder</title>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: #1e1e1e;
+            color: #fff;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 40px;
+        }
+        h1 { margin-bottom: 10px; }
+        .container {
+            display: flex;
+            gap: 40px;
+            background: #2a2a2a;
+            padding: 30px;
+            border-radius: 12px;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+        }
+        .controls {
+            display: flex;
+            flex-direction: column;
+            width: 300px;
+        }
+        textarea {
+            width: 100%;
+            height: 150px;
+            background: #333;
+            color: #fff;
+            border: 1px solid #444;
+            border-radius: 8px;
+            padding: 10px;
+            resize: none;
+            margin-bottom: 20px;
+        }
+        button {
+            padding: 12px;
+            background: #007bff;
+            color: white;
+            border: none;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 16px;
+            font-weight: bold;
+            transition: background 0.2s;
+        }
+        button:hover { background: #0056b3; }
+        button.stop { background: #dc3545; margin-top: 10px;}
+        button.stop:hover { background: #a71d2a; }
+        
+        .status {
+            margin-top: 20px;
+            font-size: 14px;
+            color: #aaa;
+        }
+
+        #lumilink-canvas {
+            background: #fff;
+            border-radius: 50%;
+            box-shadow: 0 0 20px rgba(0,0,0,0.8);
+        }
+    </style>
+</head>
+<body>
+
+    <h1>LumiLink Encoder (Iris)</h1>
+    
+    <div class="container">
+        <div class="controls">
+            <label for="text-input" style="margin-bottom:8px;">Payload (Text):</label>
+            <textarea id="text-input" placeholder="Enter text to transmit...">HELLO WORLD</textarea>
+            
+            <button id="btn-start">Start Transmission</button>
+            <button id="btn-stop" class="stop" disabled>Stop</button>
+            
+            <div class="status" id="status-text">Ready.</div>
+        </div>
+        
+        <div>
+            <canvas id="lumilink-canvas" width="400" height="400"></canvas>
+        </div>
+    </div>
+
+    <script>
+        // LumiLink v0.1 Constants
+        const COLORS = ['#000000', '#FF0000', '#00FF00', '#0000FF']; // 00, 01, 10, 11
+        const RINGS = [16, 32, 48, 64, 96]; // Total 256 sectors
+        const FPS = 10;
+        
+        let transmitInterval = null;
+        let sequenceId = 0;
+        let currentPacketIdx = 0;
+        let packets = [];
+
+        // CRC-32 Implementation
+        const crcTable = (function() {
+            let c;
+            let crcTable = [];
+            for(let n =0; n < 256; n++){
+                c = n;
+                for(let k =0; k < 8; k++){
+                    c = ((c&1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1));
+                }
+                crcTable[n] = c;
+            }
+            return crcTable;
+        })();
+
+        function crc32(buffer) {
+            let crc = 0 ^ (-1);
+            for (let i = 0; i < buffer.length; i++) {
+                crc = (crc >>> 8) ^ crcTable[(crc ^ buffer[i]) & 0xFF];
+            }
+            return (crc ^ (-1)) >>> 0;
+        }
+
+        // Convert string to UTF-8 array
+        function encodeUTF8(str) {
+            return new TextEncoder().encode(str);
+        }
+
+        function buildPackets(text) {
+            const dataBytes = encodeUTF8(text);
+            const MAX_PAYLOAD = 37;
+            const totalPackets = Math.ceil(dataBytes.length / MAX_PAYLOAD) || 1;
+            
+            let builtPackets = [];
+            
+            for (let i = 0; i < totalPackets; i++) {
+                let packet = new Uint8Array(64);
+                
+                // Byte 1: Version (0x10 = v0.1)
+                packet[1] = 0x10;
+                // Byte 2: Type (0x01 = Text)
+                packet[2] = 0x01;
+                // Byte 3-4: Total Packets
+                packet[3] = (totalPackets >> 8) & 0xFF;
+                packet[4] = totalPackets & 0xFF;
+                // Byte 5-6: Current Packet
+                packet[5] = (i >> 8) & 0xFF;
+                packet[6] = i & 0xFF;
+                
+                // Byte 11-47: Payload
+                let startIdx = i * MAX_PAYLOAD;
+                let payloadChunk = dataBytes.slice(startIdx, startIdx + MAX_PAYLOAD);
+                packet.set(payloadChunk, 11);
+                
+                // Parity bytes 48-55 will be left 0 for v0.1 basic
+                
+                builtPackets.push(packet);
+            }
+            return builtPackets;
+        }
+
+        function finalizePacketAndExtractColors(packet, seqId) {
+            packet[0] = seqId & 0xFF;
+            
+            // Calculate CRC of bytes 0-6 and 11-63
+            // To do this, we copy the bytes into a temp buffer skipping 7-10
+            let crcBuffer = new Uint8Array(60);
+            crcBuffer.set(packet.slice(0, 7), 0);
+            crcBuffer.set(packet.slice(11, 64), 7);
+            
+            let checksum = crc32(crcBuffer);
+            packet[7] = (checksum >>> 24) & 0xFF;
+            packet[8] = (checksum >>> 16) & 0xFF;
+            packet[9] = (checksum >>> 8) & 0xFF;
+            packet[10] = checksum & 0xFF;
+            
+            // Convert 64 bytes -> 256 colors
+            let colorIndices = [];
+            for (let i = 0; i < 64; i++) {
+                let byte = packet[i];
+                colorIndices.push((byte >> 6) & 0x03);
+                colorIndices.push((byte >> 4) & 0x03);
+                colorIndices.push((byte >> 2) & 0x03);
+                colorIndices.push(byte & 0x03);
+            }
+            return colorIndices;
+        }
+
+        function drawIris(colorIndices) {
+            const canvas = document.getElementById('lumilink-canvas');
+            const ctx = canvas.getContext('2d');
+            ctx.clearRect(0, 0, 400, 400);
+            
+            const cx = 200, cy = 200;
+            
+            // Draw Bullseye (Alignment)
+            ctx.fillStyle = '#000'; ctx.beginPath(); ctx.arc(cx, cy, 35, 0, Math.PI*2); ctx.fill();
+            ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(cx, cy, 15, 0, Math.PI*2); ctx.fill();
+            
+            // Orientation Marker (Red dot at Angle 0)
+            ctx.fillStyle = '#FF0000';
+            ctx.beginPath();
+            ctx.arc(cx + 25, cy, 5, 0, Math.PI*2);
+            ctx.fill();
+            
+            let colorPointer = 0;
+            const maxRadius = 190;
+            const ringThickness = (maxRadius - 40) / RINGS.length;
+            
+            for (let r = 0; r < RINGS.length; r++) {
+                let inner = 40 + r * ringThickness;
+                let outer = 40 + (r+1) * ringThickness;
+                let sectors = RINGS[r];
+                
+                for (let s = 0; s < sectors; s++) {
+                    let startAngle = (s * Math.PI * 2) / sectors;
+                    let endAngle = ((s + 1) * Math.PI * 2) / sectors;
+                    
+                    let colorIdx = colorIndices[colorPointer++];
+                    ctx.fillStyle = COLORS[colorIdx];
+                    
+                    ctx.beginPath();
+                    ctx.arc(cx, cy, outer, startAngle, endAngle);
+                    ctx.arc(cx, cy, inner, endAngle, startAngle, true);
+                    ctx.fill();
+                    
+                    // White separator lines for robust computer vision edge detection
+                    ctx.strokeStyle = '#fff';
+                    ctx.lineWidth = 1;
+                    ctx.stroke();
+                }
+            }
+        }
+
+        function drawIdle() {
+            // Draw an empty/gray iris to indicate idle state
+            let idleColors = new Array(256).fill(0); // All black
+            drawIris(idleColors);
+        }
+
+        function tickTransmission() {
+            if (packets.length === 0) return;
+            
+            let packet = packets[currentPacketIdx];
+            let colorIndices = finalizePacketAndExtractColors(packet, sequenceId);
+            drawIris(colorIndices);
+            
+            document.getElementById('status-text').innerText = 
+                `Transmitting packet ${currentPacketIdx + 1} / ${packets.length} | SeqID: ${sequenceId & 0xFF}`;
+            
+            sequenceId++;
+            currentPacketIdx = (currentPacketIdx + 1) % packets.length; // Loop carousel
+        }
+
+        document.getElementById('btn-start').addEventListener('click', () => {
+            const text = document.getElementById('text-input').value;
+            if (!text) {
+                alert("Please enter text to transmit.");
+                return;
+            }
+            
+            packets = buildPackets(text);
+            currentPacketIdx = 0;
+            sequenceId = 0;
+            
+            document.getElementById('btn-start').disabled = true;
+            document.getElementById('btn-stop').disabled = false;
+            
+            if (transmitInterval) clearInterval(transmitInterval);
+            transmitInterval = setInterval(tickTransmission, 1000 / FPS);
+        });
+
+        document.getElementById('btn-stop').addEventListener('click', () => {
+            if (transmitInterval) clearInterval(transmitInterval);
+            transmitInterval = null;
+            
+            document.getElementById('btn-start').disabled = false;
+            document.getElementById('btn-stop').disabled = true;
+            document.getElementById('status-text').innerText = "Stopped.";
+            
+            drawIdle();
+        });
+
+        // Initial draw
+        drawIdle();
+    </script>
+</body>
+</html>

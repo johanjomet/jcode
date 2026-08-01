@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LumiLink v0.1 - Decoder</title>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: #1e1e1e;
+            color: #fff;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 20px;
+            margin: 0;
+        }
+        h1 { margin-bottom: 10px; font-size: 24px; }
+        
+        .container {
+            position: relative;
+            margin-top: 20px;
+        }
+
+        video {
+            background: #000;
+            border-radius: 12px;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+            width: 400px;
+            height: 400px;
+            object-fit: cover;
+            transform: scaleX(-1); /* Mirror for front camera ease, though rear camera is better */
+        }
+        
+        /* Reticle Overlay */
+        #reticle {
+            position: absolute;
+            top: 0; left: 0;
+            width: 400px; height: 400px;
+            pointer-events: none;
+        }
+
+        .output-box {
+            margin-top: 20px;
+            width: 400px;
+            background: #2a2a2a;
+            padding: 20px;
+            border-radius: 12px;
+            box-sizing: border-box;
+        }
+        
+        h3 { margin-top: 0; color: #007bff; }
+        #decoded-text {
+            font-family: monospace;
+            font-size: 16px;
+            color: #00FF00;
+            word-wrap: break-word;
+            min-height: 50px;
+        }
+        
+        .stats {
+            margin-top: 15px;
+            font-size: 12px;
+            color: #aaa;
+            display: flex;
+            justify-content: space-between;
+        }
+        
+        button {
+            margin-top: 20px;
+            padding: 12px 20px;
+            background: #007bff;
+            color: white;
+            border: none;
+            border-radius: 6px;
+            cursor: pointer;
+            font-weight: bold;
+        }
+    </style>
+</head>
+<body>
+
+    <h1>LumiLink Decoder (Iris)</h1>
+    <p style="font-size: 14px; color: #ccc; margin-top:0;">Align the Iris perfectly within the red reticle.</p>
+    
+    <div class="container">
+        <video id="video" autoplay playsinline></video>
+        <canvas id="reticle" width="400" height="400"></canvas>
+        <canvas id="hidden-canvas" width="400" height="400" style="display:none;"></canvas>
+    </div>
+    
+    <button id="btn-start">Start Camera</button>
+
+    <div class="output-box">
+        <h3>Decoded Payload</h3>
+        <div id="decoded-text">Waiting for data...</div>
+        <div class="stats">
+            <span id="stat-packets">Packets: 0 / 0</span>
+            <span id="stat-crc">CRC Fails: 0</span>
+        </div>
+    </div>
+
+    <script>
+        const video = document.getElementById('video');
+        const hiddenCanvas = document.getElementById('hidden-canvas');
+        const ctxHidden = hiddenCanvas.getContext('2d', { willReadFrequently: true });
+        
+        const RINGS = [16, 32, 48, 64, 96]; // 256 sectors
+        
+        let packetBuffer = {};
+        let totalPacketsExpected = 0;
+        let crcFails = 0;
+        let lastSeqId = -1;
+        let isDecoding = false;
+
+        // Draw Reticle
+        function drawReticle() {
+            const canvas = document.getElementById('reticle');
+            const ctx = canvas.getContext('2d');
+            const cx = 200, cy = 200;
+            
+            ctx.clearRect(0, 0, 400, 400);
+            
+            // Outer bounding ring (radius 190)
+            ctx.strokeStyle = 'rgba(255, 0, 0, 0.5)';
+            ctx.lineWidth = 2;
+            ctx.beginPath(); ctx.arc(cx, cy, 190, 0, Math.PI*2); ctx.stroke();
+            
+            // Bullseye boundary (radius 40)
+            ctx.beginPath(); ctx.arc(cx, cy, 40, 0, Math.PI*2); ctx.stroke();
+            
+            // Orientation marker guide (angle 0)
+            ctx.fillStyle = 'rgba(255, 0, 0, 0.5)';
+            ctx.beginPath(); ctx.arc(cx + 25, cy, 6, 0, Math.PI*2); ctx.fill();
+            
+            // Crosshairs
+            ctx.beginPath(); ctx.moveTo(cx - 10, cy); ctx.lineTo(cx + 10, cy); ctx.stroke();
+            ctx.beginPath(); ctx.moveTo(cx, cy - 10); ctx.lineTo(cx, cy + 10); ctx.stroke();
+        }
+        drawReticle();
+
+        // CRC-32 Implementation
+        const crcTable = (function() {
+            let c;
+            let crcTable = [];
+            for(let n =0; n < 256; n++){
+                c = n;
+                for(let k =0; k < 8; k++){
+                    c = ((c&1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1));
+                }
+                crcTable[n] = c;
+            }
+            return crcTable;
+        })();
+
+        function crc32(buffer) {
+            let crc = 0 ^ (-1);
+            for (let i = 0; i < buffer.length; i++) {
+                crc = (crc >>> 8) ^ crcTable[(crc ^ buffer[i]) & 0xFF];
+            }
+            return (crc ^ (-1)) >>> 0;
+        }
+
+        // Color Classifier (Nearest Euclidean Distance)
+        function classifyColor(r, g, b) {
+            // Colors: Black(00), Red(01), Green(10), Blue(11)
+            const dists = [
+                { val: 0, d: r*r + g*g + b*b }, // Black
+                { val: 1, d: (r-255)**2 + g*g + b*b }, // Red
+                { val: 2, d: r*r + (g-255)**2 + b*b }, // Green
+                { val: 3, d: r*r + g*g + (b-255)**2 }  // Blue
+            ];
+            dists.sort((a,b) => a.d - b.d);
+            return dists[0].val;
+        }
+
+        function sampleFrame() {
+            if (!isDecoding) return;
+            
+            // Draw current video frame to hidden canvas
+            ctxHidden.drawImage(video, 0, 0, 400, 400);
+            const imgData = ctxHidden.getImageData(0, 0, 400, 400);
+            const pixels = imgData.data;
+
+            const cx = 200, cy = 200;
+            const maxRadius = 190;
+            const ringThickness = (maxRadius - 40) / RINGS.length;
+            
+            let colorIndices = [];
+            
+            // Sample the exact center of each sector based on the reticle
+            for (let r = 0; r < RINGS.length; r++) {
+                let midRadius = 40 + r * ringThickness + (ringThickness / 2);
+                let sectors = RINGS[r];
+                
+                for (let s = 0; s < sectors; s++) {
+                    let angle = (s * Math.PI * 2) / sectors + (Math.PI / sectors); // middle of sector
+                    
+                    // Because video is mirrored (scaleX(-1) in CSS), the actual pixel data is NOT mirrored.
+                    // If the user uses a rear camera (no mirror), we should handle it. 
+                    // Let's assume standard non-mirrored coordinate extraction for the math:
+                    let px = Math.floor(cx + midRadius * Math.cos(angle));
+                    let py = Math.floor(cy + midRadius * Math.sin(angle));
+                    
+                    let idx = (py * 400 + px) * 4;
+                    let pr = pixels[idx];
+                    let pg = pixels[idx+1];
+                    let pb = pixels[idx+2];
+                    
+                    colorIndices.push(classifyColor(pr, pg, pb));
+                }
+            }
+            
+            processSampledColors(colorIndices);
+            
+            // Request next frame
+            requestAnimationFrame(sampleFrame);
+        }
+
+        function processSampledColors(colorIndices) {
+            if (colorIndices.length !== 256) return;
+            
+            // Reconstruct 64 bytes
+            let packet = new Uint8Array(64);
+            for (let i = 0; i < 64; i++) {
+                let c1 = colorIndices[i*4];
+                let c2 = colorIndices[i*4 + 1];
+                let c3 = colorIndices[i*4 + 2];
+                let c4 = colorIndices[i*4 + 3];
+                packet[i] = (c1 << 6) | (c2 << 4) | (c3 << 2) | c4;
+            }
+            
+            let seqId = packet[0];
+            if (seqId === lastSeqId) return; // Ignore duplicate frames
+            
+            // CRC Verification
+            let crcBuffer = new Uint8Array(60);
+            crcBuffer.set(packet.slice(0, 7), 0);
+            crcBuffer.set(packet.slice(11, 64), 7);
+            
+            let calculatedCrc = crc32(crcBuffer);
+            let packetCrc = (packet[7] << 24) | (packet[8] << 16) | (packet[9] << 8) | packet[10];
+            
+            // Note: JS bitwise ops deal with signed 32-bit ints, so we use >>> 0 to ensure unsigned comparison
+            if ((calculatedCrc >>> 0) !== (packetCrc >>> 0)) {
+                crcFails++;
+                document.getElementById('stat-crc').innerText = `CRC Fails: ${crcFails}`;
+                return;
+            }
+            
+            lastSeqId = seqId;
+            
+            // Parse Packet
+            let version = packet[1];
+            let type = packet[2]; // 1 = text
+            let total = (packet[3] << 8) | packet[4];
+            let current = (packet[5] << 8) | packet[6];
+            
+            if (total === 0) return;
+            
+            totalPacketsExpected = total;
+            packetBuffer[current] = packet.slice(11, 48); // 37 payload bytes
+            
+            let receivedCount = Object.keys(packetBuffer).length;
+            document.getElementById('stat-packets').innerText = `Packets: ${receivedCount} / ${totalPacketsExpected}`;
+            
+            // Check if transfer complete
+            if (receivedCount === totalPacketsExpected) {
+                assemblePayload();
+            }
+        }
+
+        function assemblePayload() {
+            let totalBytes = totalPacketsExpected * 37;
+            let fullBuffer = new Uint8Array(totalBytes);
+            
+            for (let i = 0; i < totalPacketsExpected; i++) {
+                if (packetBuffer[i]) {
+                    fullBuffer.set(packetBuffer[i], i * 37);
+                }
+            }
+            
+            // Decode UTF-8 (removing null padding)
+            let endIdx = fullBuffer.indexOf(0);
+            if (endIdx === -1) endIdx = fullBuffer.length;
+            
+            let text = new TextDecoder().decode(fullBuffer.slice(0, endIdx));
+            document.getElementById('decoded-text').innerText = text;
+            
+            // Reset for next stream
+            packetBuffer = {};
+            // Don't reset totalPacketsExpected immediately so UI stays
+        }
+
+        document.getElementById('btn-start').addEventListener('click', async () => {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ 
+                    video: { facingMode: 'environment', width: 400, height: 400 } 
+                });
+                video.srcObject = stream;
+                
+                // Ensure video doesn't mirror if it's the rear camera
+                const track = stream.getVideoTracks()[0];
+                const settings = track.getSettings();
+                if (settings.facingMode === 'environment') {
+                    video.style.transform = 'scaleX(1)';
+                } else {
+                    video.style.transform = 'scaleX(1)'; // Actually, let's force no mirror for accurate reticle alignment
+                }
+
+                document.getElementById('btn-start').style.display = 'none';
+                
+                video.onloadedmetadata = () => {
+                    isDecoding = true;
+                    requestAnimationFrame(sampleFrame);
+                };
+            } catch (err) {
+                alert("Camera access denied or unavailable. " + err.message);
+            }
+        });
+    </script>
+</body>
+</html>
