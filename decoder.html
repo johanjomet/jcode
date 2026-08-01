@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>LumiLink v0.1 - Decoder (Robust Auto-Align)</title>
+    <title>LumiLink v0.1 - Decoder (Aspect-Correct Auto-Align)</title>
     <style>
         body {
             font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
@@ -20,28 +20,35 @@
         .container {
             position: relative;
             margin-top: 10px;
+            width: 100%;
+            max-width: 600px;
+            display: flex;
+            justify-content: center;
         }
 
         video {
             background: #000;
             border-radius: 12px;
             box-shadow: 0 10px 30px rgba(0,0,0,0.5);
-            width: 400px;
-            height: 400px;
-            object-fit: cover;
+            width: 100%;
+            height: auto;
+            max-height: 60vh;
         }
         
         /* Debug Overlay */
         #debug-canvas {
             position: absolute;
             top: 0; left: 0;
-            width: 400px; height: 400px;
+            width: 100%;
+            height: 100%;
             pointer-events: none;
+            object-fit: contain;
         }
 
         .output-box {
             margin-top: 20px;
-            width: 400px;
+            width: 100%;
+            max-width: 600px;
             background: #2a2a2a;
             padding: 20px;
             border-radius: 12px;
@@ -80,12 +87,12 @@
 <body>
 
     <h1>LumiLink Decoder</h1>
-    <p style="font-size: 14px; color: #ccc; margin-top:0;">Point at the Iris. Ensure Green Tracker locks.</p>
+    <p style="font-size: 14px; color: #ccc; margin-top:0; text-align:center;">Point at the Iris.<br>Green tracker means it has locked on.</p>
     
-    <div class="container">
+    <div class="container" id="video-container">
         <video id="video" autoplay playsinline></video>
-        <canvas id="debug-canvas" width="400" height="400"></canvas>
-        <canvas id="hidden-canvas" width="400" height="400" style="display:none;"></canvas>
+        <canvas id="debug-canvas"></canvas>
+        <canvas id="hidden-canvas" style="display:none;"></canvas>
     </div>
     
     <button id="btn-start">Start Camera</button>
@@ -154,26 +161,51 @@
         function sampleFrame() {
             if (!isDecoding) return;
             
-            ctxHidden.drawImage(video, 0, 0, 400, 400);
-            const imgData = ctxHidden.getImageData(0, 0, 400, 400);
+            let vw = video.videoWidth;
+            let vh = video.videoHeight;
+            
+            if (vw === 0 || vh === 0) {
+                requestAnimationFrame(sampleFrame);
+                return;
+            }
+
+            // Dynamically resize internal canvases to match exact camera resolution to avoid aspect ratio squashing!
+            if (hiddenCanvas.width !== vw) {
+                hiddenCanvas.width = vw;
+                hiddenCanvas.height = vh;
+                debugCanvas.width = vw;
+                debugCanvas.height = vh;
+            }
+            
+            ctxHidden.drawImage(video, 0, 0, vw, vh);
+            const imgData = ctxHidden.getImageData(0, 0, vw, vh);
             const pixels = imgData.data;
 
-            // 1. Find the White Center
+            // 1. Find the Magenta Center (immune to white glare)
             let wSumX = 0, wSumY = 0, wCount = 0;
             
-            // Scan middle 300x300
-            for (let y = 50; y < 350; y += 2) {
-                for (let x = 50; x < 350; x += 2) {
-                    let idx = (y * 400 + x) * 4;
+            // Scan middle 80% of screen for speed
+            let scanSizeX = vw * 0.8;
+            let scanSizeY = vh * 0.8;
+            let startX = Math.floor((vw - scanSizeX) / 2);
+            let endX = Math.floor(startX + scanSizeX);
+            let startY = Math.floor((vh - scanSizeY) / 2);
+            let endY = Math.floor(startY + scanSizeY);
+            
+            // Sample every 4th pixel for speed
+            for (let y = startY; y < endY; y += 4) {
+                for (let x = startX; x < endX; x += 4) {
+                    let idx = (y * vw + x) * 4;
                     let r = pixels[idx], g = pixels[idx+1], b = pixels[idx+2];
                     
-                    if (r > 180 && g > 180 && b > 180) {
+                    // Magenta: High Red, High Blue, Low Green
+                    if (r > 150 && b > 150 && g < 100) {
                         wSumX += x; wSumY += y; wCount++;
                     }
                 }
             }
             
-            ctxDebug.clearRect(0, 0, 400, 400);
+            ctxDebug.clearRect(0, 0, vw, vh);
             
             if (wCount > 10) {
                 let cx = wSumX / wCount;
@@ -182,17 +214,20 @@
                 // 2. Find the Cyan Orientation Dot
                 let cSumX = 0, cSumY = 0, cCount = 0;
                 
-                let startX = Math.max(0, Math.floor(cx - 60));
-                let endX = Math.min(400, Math.floor(cx + 60));
-                let startY = Math.max(0, Math.floor(cy - 60));
-                let endY = Math.min(400, Math.floor(cy + 60));
+                // Search in a bounding box around the center (max 20% of screen size)
+                let searchRad = Math.min(vw, vh) * 0.2;
+                let cStartX = Math.max(0, Math.floor(cx - searchRad));
+                let cEndX = Math.min(vw, Math.floor(cx + searchRad));
+                let cStartY = Math.max(0, Math.floor(cy - searchRad));
+                let cEndY = Math.min(vh, Math.floor(cy + searchRad));
                 
-                for (let y = startY; y < endY; y++) {
-                    for (let x = startX; x < endX; x++) {
-                        let idx = (y * 400 + x) * 4;
+                // Finer resolution search for the smaller dot
+                for (let y = cStartY; y < cEndY; y += 2) {
+                    for (let x = cStartX; x < cEndX; x += 2) {
+                        let idx = (y * vw + x) * 4;
                         let r = pixels[idx], g = pixels[idx+1], b = pixels[idx+2];
                         
-                        // Dominant cyan: high green and blue, low red
+                        // Cyan: High Green, High Blue, Low Red
                         if (g > 150 && b > 150 && r < 100) {
                             cSumX += x; cSumY += y; cCount++;
                         }
@@ -232,14 +267,14 @@
                             let px = Math.floor(cx + midRadius * Math.cos(theta));
                             let py = Math.floor(cy + midRadius * Math.sin(theta));
                             
-                            if (px >= 0 && px < 400 && py >= 0 && py < 400) {
-                                let idx = (py * 400 + px) * 4;
+                            if (px >= 0 && px < vw && py >= 0 && py < vh) {
+                                let idx = (py * vw + px) * 4;
                                 let pr = pixels[idx], pg = pixels[idx+1], pb = pixels[idx+2];
                                 colorIndices.push(classifyColorRobust(pr, pg, pb));
                                 
                                 // Draw debug sample point
-                                ctxDebug.fillStyle = 'rgba(255,255,255,0.5)';
-                                ctxDebug.fillRect(px, py, 2, 2);
+                                ctxDebug.fillStyle = 'rgba(255,255,255,0.7)';
+                                ctxDebug.fillRect(px - 1, py - 1, 3, 3);
                             } else {
                                 colorIndices.push(0);
                             }
@@ -343,8 +378,9 @@
 
         document.getElementById('btn-start').addEventListener('click', async () => {
             try {
+                // Remove environment facing mode constraint for easier desktop testing, but prefer rear camera
                 const stream = await navigator.mediaDevices.getUserMedia({ 
-                    video: { facingMode: 'environment', width: 400, height: 400 } 
+                    video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } } 
                 });
                 video.srcObject = stream;
                 document.getElementById('btn-start').style.display = 'none';
